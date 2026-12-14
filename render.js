@@ -20,11 +20,60 @@ function requireFile(filePath) {
   if (!fs.existsSync(filePath)) {
     throw new Error(`الملف غير موجود: ${filePath}`);
   }
+
+  const stats = fs.statSync(filePath);
+
+  if (stats.size === 0) {
+    throw new Error(`الملف فارغ: ${filePath}`);
+  }
+}
+
+function validateGlb(filePath) {
+  const file = fs.openSync(filePath, "r");
+  const header = Buffer.alloc(12);
+
+  try {
+    fs.readSync(file, header, 0, 12, 0);
+  } finally {
+    fs.closeSync(file);
+  }
+
+  const magic = header.toString("ascii", 0, 4);
+  const version = header.readUInt32LE(4);
+  const declaredLength = header.readUInt32LE(8);
+  const actualLength = fs.statSync(filePath).size;
+
+  if (magic !== "glTF") {
+    throw new Error(
+      `${filePath} ليس ملف GLB صالحًا. ` +
+      `البداية المقروءة هي: ${JSON.stringify(magic)}`
+    );
+  }
+
+  if (version !== 2) {
+    throw new Error(
+      `${filePath} يستخدم GLB version ${version}، والمطلوب version 2`
+    );
+  }
+
+  if (declaredLength > actualLength) {
+    throw new Error(
+      `${filePath} غير مكتمل: ` +
+      `الحجم المعلن ${declaredLength} بايت، ` +
+      `لكن الحجم الفعلي ${actualLength} بايت`
+    );
+  }
+
+  console.log(
+    `Valid GLB: version=${version}, ` +
+    `declared=${declaredLength}, actual=${actualLength}`
+  );
 }
 
 try {
   requireFile(AVATAR_PATH);
   requireFile(AUDIO_PATH);
+  validateGlb(AVATAR_PATH);
 
   fs.rmSync(TEMP_VIDEO_DIR, {
     recursive: true,
@@ -41,6 +90,7 @@ try {
       "--no-sandbox",
       "--disable-dev-shm-usage",
       "--enable-webgl",
+      "--enable-unsafe-swiftshader",
       "--use-gl=angle",
       "--use-angle=swiftshader",
       "--autoplay-policy=no-user-gesture-required"
@@ -81,11 +131,17 @@ try {
   console.log("انتظار تحميل المجسم...");
 
   await page.waitForFunction(
-    () => window.avatarReady === true,
+    () => window.avatarReady === true || window.avatarError !== null,
     {
-      timeout: 180000
+      timeout: 120000
     }
   );
+
+  const avatarError = await page.evaluate(() => window.avatarError);
+
+  if (avatarError) {
+    throw new Error(`فشل تحميل الشخصية داخل المتصفح: ${avatarError}`);
+  }
 
   console.log("تم تحميل المجسم. بدء الصوت...");
 
@@ -110,9 +166,6 @@ try {
 
   const recordedVideo = page.video();
 
-  /*
-   * يجب إغلاق context حتى يكتمل ملف Playwright.
-   */
   await context.close();
   context = null;
 
@@ -159,7 +212,6 @@ try {
   });
 
   console.log(`تم إنشاء الفيديو بنجاح: ${OUTPUT_PATH}`);
-
 } catch (error) {
   console.error("فشل إنشاء الفيديو:");
   console.error(error);
