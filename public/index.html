@@ -81,6 +81,8 @@
 
     window.avatarReady = false;
     window.avatarError = null;
+    window.avatarReport = null;   // تقرير فحص المجسم
+    window.avatarFrames = 0;      // عدد الإطارات المرسومة فعليًا (لكشف التجمد)
     window.startAudio = null;
 
     /* ------------------------------------------------------------------ */
@@ -93,12 +95,193 @@
     let head = null;
     let headAudio = null;
     let audioSource = null;
+    let analyser = null;
     let gestureTimer = null;
     let cleanupTimer = null;
+
+    /* مساعد الفم الاحتياطي (يُفعَّل فقط إذا لم يملك المجسم visemes كافية) */
+    const mouthAssist = { key: null, level: 0, buffer: null };
 
     function setStatus(message) {
       statusElement.textContent = message;
       console.log(message);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* إصلاح توافق المجسم مع TalkingHead                                     */
+    /* ------------------------------------------------------------------ */
+
+    /*
+     * السبب الجذري لتجمّد الشخصية:
+     * TalkingHead يقرأ في كل إطار هذه المفاتيح مباشرةً، فإذا غاب أحدها من
+     * المجسم يحدث خطأ "Cannot set properties of undefined" قبل رسم الإطار،
+     * فتبقى الشخصية ثابتة تمامًا (لا فم ولا عينان ولا جسم).
+     */
+    const REQUIRED_KEYS = [
+      "eyeBlinkLeft", "eyeBlinkRight", "eyesClosed",
+      "eyesLookDown", "eyesLookUp",
+      "eyeLookInLeft", "eyeLookOutLeft", "eyeLookInRight", "eyeLookOutRight",
+      "browDownLeft", "browDownRight"
+    ];
+
+    /*
+     * أسماء بديلة شائعة (ARKit بصيغ مختلفة، VRM، Blender ...).
+     * تُقارَن بعد تحويلها إلى أحرف صغيرة وحذف الرموز.
+     * يقبل التطابق التام، أو أن ينتهي الاسم بها (للبادئات مثل cc_ أو Face.).
+     */
+    const ALIASES = {
+      eyeBlinkLeft: ["eyeblinkleft", "eyeblinkl", "blinkleft", "blinkl", "eyecloseleft", "eyescloseleft", "eyeclosedleft"],
+      eyeBlinkRight: ["eyeblinkright", "eyeblinkr", "blinkright", "blinkr", "eyecloseright", "eyescloseright", "eyeclosedright"],
+      eyesClosed: ["eyesclosed", "eyeclosed", "eyesclose", "blink", "blinkboth"],
+      jawOpen: ["jawopen", "mouthopen", "mouthopened", "jawdown"],
+      viseme_aa: ["visemeaa", "vrcvaa", "aa", "a"],
+      viseme_E: ["visemee", "vrcvee", "ee", "e"],
+      viseme_I: ["visemei", "vrcvih", "ih", "i"],
+      viseme_O: ["visemeo", "vrcvoh", "oh", "o"],
+      viseme_U: ["visemeu", "vrcvou", "ou", "u"]
+    };
+
+    const normalizeName = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+    function nameMatches(normalized, candidate) {
+      return (
+        normalized === candidate ||
+        (candidate.length >= 6 && normalized.endsWith(candidate))
+      );
+    }
+
+    /* مدخل morph target فارغ بنفس بنية TalkingHead، لا يؤثر على الشكل */
+    function createMorphEntry(key) {
+      return {
+        fixed: null, realtime: null, system: null, systemd: null,
+        newvalue: null, ref: null,
+        min: head.mtMinExceptions.hasOwnProperty(key) ? head.mtMinExceptions[key] : head.mtMinDefault,
+        max: head.mtMaxExceptions.hasOwnProperty(key) ? head.mtMaxExceptions[key] : head.mtMaxDefault,
+        easing: head.mtEasingDefault,
+        base: null, v: 0, needsUpdate: false,
+        acc: (head.mtAccExceptions.hasOwnProperty(key) ? head.mtAccExceptions[key] : head.mtAccDefault) / 1000,
+        maxv: (head.mtMaxVExceptions.hasOwnProperty(key) ? head.mtMaxVExceptions[key] : head.mtMaxVDefault) / 1000,
+        limit: head.mtLimits.hasOwnProperty(key) ? head.mtLimits[key] : null,
+        onchange: head.mtOnchange.hasOwnProperty(key) ? head.mtOnchange[key] : null,
+        baseline: head.mtBaselineExceptions.hasOwnProperty(key)
+          ? head.mtBaselineExceptions[key]
+          : head.mtBaselineDefault,
+        value: 0, applied: 0,
+        ms: [], is: []
+      };
+    }
+
+    function repairAvatar() {
+      const report = { aliased: {}, stubbed: [] };
+
+      /* 1) ربط الأسماء البديلة بالأسماء القياسية */
+      for (const [key, candidates] of Object.entries(ALIASES)) {
+        const existing = head.mtAvatar[key];
+
+        if (existing && existing.ms.length > 0) continue;
+
+        const matches = [];
+
+        for (const mesh of head.morphs) {
+          for (const [name, index] of Object.entries(mesh.morphTargetDictionary)) {
+            const normalized = normalizeName(name);
+
+            if (candidates.some((c) => nameMatches(normalized, c))) {
+              matches.push({ mesh, index, name });
+            }
+          }
+        }
+
+        if (matches.length === 0) continue;
+
+        const entry = existing || (head.mtAvatar[key] = createMorphEntry(key));
+
+        for (const { mesh, index } of matches) {
+          entry.ms.push(mesh.morphTargetInfluences);
+          entry.is.push(index);
+        }
+
+        entry.needsUpdate = true;
+        report.aliased[key] = matches.map((m) => m.name);
+      }
+
+      /* 2) مدخلات فارغة للمفاتيح التي يتطلبها TalkingHead ولم تُوجد */
+      for (const key of REQUIRED_KEYS) {
+        if (!head.mtAvatar[key]) {
+          head.mtAvatar[key] = createMorphEntry(key);
+          report.stubbed.push(key);
+        }
+      }
+
+      return report;
+    }
+
+    function inspectAvatar(repairReport) {
+      const has = (key) => !!head.mtAvatar[key] && head.mtAvatar[key].ms.length > 0;
+
+      const visemeKeys = Object.keys(head.mtAvatar).filter(
+        (k) => k.startsWith("viseme_") && has(k)
+      );
+
+      /* مفتاح الفتح الاحتياطي للفم (فك/فم) */
+      const assistKey = ["jawOpen", "mouthOpen"].find(has) || null;
+
+      return {
+        morphMeshes: head.morphs.length,
+        morphTargets: Object.keys(head.mtAvatar).filter(has).length,
+        visemes: visemeKeys.length,
+        blink: has("eyeBlinkLeft") && has("eyeBlinkRight"),
+        jawOrMouthOpen: assistKey,
+        mouthAssistEnabled: visemeKeys.length < 8 && assistKey !== null,
+        ...repairReport
+      };
+    }
+
+    function printReport(report) {
+      console.log("AVATAR_REPORT " + JSON.stringify(report));
+
+      if (report.visemes === 0 && !report.jawOrMouthOpen) {
+        console.warn(
+          "تحذير: المجسم لا يملك أي morph target للفم، لن يتحرك الفم. " +
+          "صدّر المجسم مع ARKit + Oculus Visemes."
+        );
+      }
+
+      if (!report.blink) {
+        console.warn(
+          "تحذير: المجسم لا يملك eyeBlinkLeft/eyeBlinkRight، لن يرمش."
+        );
+      }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* مساعد الفم الاحتياطي: يفتح الفم حسب شدة الصوت                         */
+    /* ------------------------------------------------------------------ */
+
+    function updateMouthAssist() {
+      if (!mouthAssist.key || !analyser || !audioSource) {
+        return;
+      }
+
+      analyser.getFloatTimeDomainData(mouthAssist.buffer);
+
+      let sum = 0;
+
+      for (const sample of mouthAssist.buffer) {
+        sum += sample * sample;
+      }
+
+      const rms = Math.sqrt(sum / mouthAssist.buffer.length);
+      const target = Math.min(0.75, Math.pow(rms * 9, 0.85));
+
+      /* فتح أسرع من الإغلاق ليبدو طبيعيًا */
+      const speed = target > mouthAssist.level ? 0.5 : 0.2;
+      mouthAssist.level += (target - mouthAssist.level) * speed;
+
+      Object.assign(head.mtAvatar[mouthAssist.key], {
+        newvalue: mouthAssist.level,
+        needsUpdate: true
+      });
     }
 
     /* ------------------------------------------------------------------ */
@@ -173,6 +356,13 @@
         audioSource.disconnect();
         audioSource = null;
       }
+
+      if (analyser) {
+        analyser.disconnect();
+        analyser = null;
+      }
+
+      mouthAssist.level = 0;
     }
 
     /* ------------------------------------------------------------------ */
@@ -209,6 +399,12 @@
       audioSource.connect(head.audioCtx.destination);
       audioSource.connect(headAudio);
 
+      /* محلل الشدة لمساعد الفم الاحتياطي */
+      analyser = head.audioCtx.createAnalyser();
+      analyser.fftSize = 1024;
+      mouthAssist.buffer = new Float32Array(analyser.fftSize);
+      audioSource.connect(analyser);
+
       headAudio.start();
       startGestures();
 
@@ -241,6 +437,26 @@
     /* تهيئة الشخصية                                                       */
     /* ------------------------------------------------------------------ */
 
+    function explainError(message) {
+      if (message.includes("Blend shapes not found")) {
+        return (
+          `${message} — المجسم لا يحتوي على أي Morph Targets (Blend Shapes). ` +
+          "صدّره مع ARKit + Oculus Visemes (مثل Ready Player Me بالمعاملات " +
+          "morphTargets=ARKit,Oculus Visemes)."
+        );
+      }
+
+      if (/Avatar object .* not found/.test(message)) {
+        return (
+          `${message} — أسماء عظام المجسم غير متوافقة مع TalkingHead. ` +
+          "المطلوب هيكل بأسماء Mixamo/Ready Player Me " +
+          "(Hips, Spine, Neck, Head, LeftEye, RightEye, LeftArm ...)."
+        );
+      }
+
+      return message;
+    }
+
     async function initializeAvatar() {
       try {
         setStatus("جاري تهيئة الشخصية ثلاثية الأبعاد...");
@@ -267,6 +483,24 @@
           avatarMood: "neutral"
         });
 
+        /* فحص المجسم وإصلاح ما ينقصه قبل أن يبدأ الرسم الفعلي */
+        const report = inspectAvatar(repairAvatar());
+        window.avatarReport = report;
+        printReport(report);
+
+        if (report.mouthAssistEnabled) {
+          mouthAssist.key = report.jawOrMouthOpen;
+        }
+
+        /* عدّاد إطارات حقيقي: يعتمد عليه render.js لكشف التجمد */
+        const renderer = head.renderer;
+        const originalRender = renderer.render.bind(renderer);
+
+        renderer.render = (...args) => {
+          window.avatarFrames++;
+          return originalRender(...args);
+        };
+
         setStatus("جاري تهيئة نظام تحليل الصوت...");
 
         await head.audioCtx.audioWorklet.addModule(
@@ -282,23 +516,29 @@
         await headAudio.loadModel(`${HEADAUDIO_BASE}/dist/model-en-mixed.bin`);
 
         /* تحديث حركة الفم مع كل إطار */
-        head.opt.update = headAudio.update.bind(headAudio);
+        head.opt.update = (dt) => {
+          headAudio.update(dt);
+          updateMouthAssist();
+        };
 
         /* ربط قيم visemes بـ morph targets في المجسم */
         headAudio.onvalue = (key, value) => {
           const target = head?.mtAvatar?.[key];
 
-          if (target) {
+          if (target && target.ms.length > 0) {
             Object.assign(target, { newvalue: value, needsUpdate: true });
           }
         };
 
+        window.avatarDebug = { head, headAudio };
         window.startAudio = startAudio;
         window.avatarReady = true;
 
         setStatus("تم تجهيز الشخصية بنجاح");
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = explainError(
+          error instanceof Error ? error.message : String(error)
+        );
 
         console.error("Avatar initialization failed:", error);
 
