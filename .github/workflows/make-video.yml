@@ -42,31 +42,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg
 
-      - name: Validate avatar GLB file
+      - name: Validate assets
         run: |
           set -e
 
-          test -f assets/avatar.glb
           test -s assets/avatar.glb
-          test -f assets/audio.mp3
           test -s assets/audio.mp3
-
-          echo "Avatar file information:"
-          file assets/avatar.glb
-          ls -lh assets/avatar.glb
-
-          echo "First 4 bytes of avatar.glb:"
-          xxd -l 16 assets/avatar.glb
 
           MAGIC=$(xxd -p -l 4 assets/avatar.glb)
 
           if [ "$MAGIC" != "676c5446" ]; then
-            echo "ERROR: assets/avatar.glb is not a valid GLB file."
-            echo "Expected first bytes: 676c5446, received: $MAGIC"
+            echo "assets/avatar.glb ليس ملف GLB صالحًا"
+            echo "Expected: 676c5446"
+            echo "Received: $MAGIC"
             exit 1
           fi
 
-          echo "GLB header detected successfully."
+          echo "Assets are valid."
 
       - name: Start local server
         run: |
@@ -75,8 +67,7 @@ jobs:
 
           for i in {1..30}; do
             if curl --silent --fail \
-              http://127.0.0.1:4173/public/index.html \
-              > /dev/null; then
+              http://127.0.0.1:4173/public/index.html > /dev/null; then
               echo "Local server is ready"
               exit 0
             fi
@@ -84,14 +75,14 @@ jobs:
             sleep 1
           done
 
-          echo "Local server did not start"
+          echo "Local server failed to start"
           cat server.log
           exit 1
 
       - name: Render video
         run: npm run render
 
-      - name: Verify output video
+      - name: Verify output
         run: |
           test -s output.mp4
           ffprobe -v error output.mp4
