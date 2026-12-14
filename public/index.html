@@ -28,7 +28,7 @@
       bottom: 16px;
       max-width: calc(100vw - 32px);
       padding: 10px 14px;
-      color: #fff;
+      color: #ffffff;
       background: rgba(0, 0, 0, 0.75);
       border-radius: 6px;
       font-family: Arial, sans-serif;
@@ -63,12 +63,12 @@
     window.avatarReady = false;
     window.avatarError = null;
     window.videoFinished = false;
+    window.audioDuration = 0;
     window.startAudio = null;
 
     let head = null;
     let headAudio = null;
     let audioSource = null;
-    let finishTimer = null;
 
     function setStatus(message) {
       statusElement.textContent = message;
@@ -114,14 +114,8 @@
           "https://cdn.jsdelivr.net/gh/met4citizen/HeadAudio@v1.1.0/dist/model-en-mixed.bin"
         );
 
-        /*
-         * TalkingHead يستدعي opt.update مع كل إطار.
-         */
         head.opt.update = headAudio.update.bind(headAudio);
 
-        /*
-         * ربط visemes مع morph targets في المجسم.
-         */
         headAudio.onvalue = (key, value) => {
           if (head && head.mtAvatar && head.mtAvatar[key]) {
             Object.assign(head.mtAvatar[key], {
@@ -140,11 +134,6 @@
             await head.audioCtx.resume();
           }
 
-          if (finishTimer) {
-            clearTimeout(finishTimer);
-            finishTimer = null;
-          }
-
           if (audioSource) {
             try {
               audioSource.stop();
@@ -157,6 +146,7 @@
           }
 
           window.videoFinished = false;
+          window.audioDuration = 0;
 
           setStatus("جاري تحميل الملف الصوتي...");
 
@@ -174,17 +164,12 @@
           const audioBuffer =
             await head.audioCtx.decodeAudioData(audioData);
 
+          window.audioDuration = audioBuffer.duration;
+
           audioSource = head.audioCtx.createBufferSource();
           audioSource.buffer = audioBuffer;
 
-          /*
-           * تشغيل الصوت مباشرة.
-           */
           audioSource.connect(head.audioCtx.destination);
-
-          /*
-           * إرسال نسخة إلى HeadAudio لتحليل حركة الفم.
-           */
           audioSource.connect(headAudio);
 
           headAudio.start();
@@ -192,24 +177,11 @@
 
           setStatus("جاري تشغيل الصوت وتسجيل حركة الفم...");
 
-          let finished = false;
-
-          const finishVideo = () => {
-            if (finished) {
-              return;
-            }
-
-            finished = true;
-
-            if (finishTimer) {
-              clearTimeout(finishTimer);
-              finishTimer = null;
-            }
-
+          audioSource.onended = () => {
             try {
               headAudio.stop();
             } catch {
-              // HeadAudio متوقف مسبقًا
+              // متوقف مسبقًا
             }
 
             if (audioSource) {
@@ -217,27 +189,13 @@
               audioSource = null;
             }
 
-            /*
-             * مهلة قصيرة لإنهاء آخر حركة للفم.
-             */
             window.setTimeout(() => {
               window.videoFinished = true;
               setStatus("اكتمل تشغيل الصوت");
             }, 700);
           };
 
-          /*
-           * المسار الأساسي.
-           */
-          audioSource.onended = finishVideo;
-
-          /*
-           * مسار احتياطي لـ Chromium headless.
-           */
-          finishTimer = window.setTimeout(
-            finishVideo,
-            Math.ceil(audioBuffer.duration * 1000) + 1500
-          );
+          return audioBuffer.duration;
         };
 
         window.avatarReady = true;
