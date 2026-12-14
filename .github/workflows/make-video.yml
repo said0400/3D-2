@@ -23,6 +23,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          lfs: true
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -40,13 +42,41 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg
 
+      - name: Validate avatar GLB file
+        run: |
+          set -e
+
+          test -f assets/avatar.glb
+          test -s assets/avatar.glb
+          test -f assets/audio.mp3
+          test -s assets/audio.mp3
+
+          echo "Avatar file information:"
+          file assets/avatar.glb
+          ls -lh assets/avatar.glb
+
+          echo "First 4 bytes of avatar.glb:"
+          xxd -l 16 assets/avatar.glb
+
+          MAGIC=$(xxd -p -l 4 assets/avatar.glb)
+
+          if [ "$MAGIC" != "676c5446" ]; then
+            echo "ERROR: assets/avatar.glb is not a valid GLB file."
+            echo "Expected first bytes: 676c5446, received: $MAGIC"
+            exit 1
+          fi
+
+          echo "GLB header detected successfully."
+
       - name: Start local server
         run: |
           npm start > server.log 2>&1 &
           echo $! > server.pid
 
           for i in {1..30}; do
-            if curl --silent --fail http://127.0.0.1:4173/public/index.html > /dev/null; then
+            if curl --silent --fail \
+              http://127.0.0.1:4173/public/index.html \
+              > /dev/null; then
               echo "Local server is ready"
               exit 0
             fi
@@ -57,12 +87,6 @@ jobs:
           echo "Local server did not start"
           cat server.log
           exit 1
-
-      - name: Check required assets
-        run: |
-          test -f assets/avatar.glb
-          test -f assets/audio.mp3
-          echo "Required assets found"
 
       - name: Render video
         run: npm run render
