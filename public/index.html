@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>3D Talking Avatar</title>
+
+  <style>
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #111827;
+    }
+
+    #avatar {
+      width: 100vw;
+      height: 100vh;
+    }
+
+    #status {
+      position: fixed;
+      z-index: 10;
+      left: 16px;
+      bottom: 16px;
+      padding: 8px 12px;
+      color: #ffffff;
+      background: rgba(0, 0, 0, 0.7);
+      border-radius: 6px;
+      font-family: Arial, sans-serif;
+      font-size: 14px;
+      direction: rtl;
+    }
+  </style>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.186/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186/examples/jsm/",
+      "talkinghead": "https://cdn.jsdelivr.net/gh/met4citizen/TalkingHead@v1.8.2/modules/talkinghead.mjs",
+      "headaudio": "https://cdn.jsdelivr.net/gh/met4citizen/HeadAudio@v1.1.0/modules/headaudio.mjs"
+    }
+  }
+  </script>
+</head>
+
+<body>
+  <div id="avatar"></div>
+  <div id="status">جاري التحميل...</div>
+
+  <script type="module">
+    import { TalkingHead } from "talkinghead";
+    import { HeadAudio } from "headaudio";
+
+    const avatarElement = document.getElementById("avatar");
+    const statusElement = document.getElementById("status");
+
+    window.avatarReady = false;
+    window.videoFinished = false;
+    window.startAudio = null;
+
+    let head = null;
+    let headAudio = null;
+    let audioSource = null;
+
+    function setStatus(message) {
+      statusElement.textContent = message;
+      console.log(message);
+    }
+
+    async function initialize() {
+      try {
+        setStatus("جاري تهيئة الشخصية...");
+
+        head = new TalkingHead(avatarElement, {
+          ttsEndpoint: "",
+          cameraView: "upper",
+          cameraRotateEnable: false,
+          cameraPanEnable: false,
+          cameraZoomEnable: false,
+          avatarMood: "neutral"
+        });
+
+        setStatus("جاري تحميل المجسم...");
+
+        await head.showAvatar({
+          url: "/assets/avatar.glb",
+          body: "M",
+          avatarMood: "neutral"
+        });
+
+        setStatus("جاري تهيئة تحليل الصوت...");
+
+        await head.audioCtx.audioWorklet.addModule(
+          "https://cdn.jsdelivr.net/gh/met4citizen/HeadAudio@v1.1.0/modules/headworklet.mjs"
+        );
+
+        headAudio = new HeadAudio(head.audioCtx, {
+          processorOptions: {
+            visemeEventsEnabled: true
+          }
+        });
+
+        await headAudio.loadModel(
+          "https://cdn.jsdelivr.net/gh/met4citizen/HeadAudio@v1.1.0/dist/model-en-mixed.bin"
+        );
+
+        /*
+         * TalkingHead يستدعي opt.update مع كل إطار.
+         * نستخدم ذلك لتحديث قيم حركة الفم.
+         */
+        head.opt.update = headAudio.update.bind(headAudio);
+
+        headAudio.onvalue = (key, value) => {
+          if (head.mtAvatar && head.mtAvatar[key]) {
+            Object.assign(head.mtAvatar[key], {
+              newvalue: value,
+              needsUpdate: true
+            });
+          }
+        };
+
+        window.startAudio = async () => {
+          if (!head || !headAudio) {
+            throw new Error("لم يتم تجهيز نظام الصوت");
+          }
+
+          if (head.audioCtx.state === "suspended") {
+            await head.audioCtx.resume();
+          }
+
+          if (audioSource) {
+            try {
+              audioSource.stop();
+            } catch {
+              // المصدر متوقف مسبقًا
+            }
+
+            audioSource.disconnect();
+            audioSource = null;
+          }
+
+          window.videoFinished = false;
+          setStatus("جاري تشغيل الصوت...");
+
+          const response = await fetch("/assets/audio.mp3");
+
+          if (!response.ok) {
+            throw new Error(
+              `فشل تحميل audio.mp3: ${response.status} ${response.statusText}`
+            );
+          }
+
+          const audioData = await response.arrayBuffer();
+          const audioBuffer =
+            await head.audioCtx.decodeAudioData(audioData);
+
+          audioSource = head.audioCtx.createBufferSource();
+          audioSource.buffer = audioBuffer;
+
+          /*
+           * يتم إرسال الصوت إلى مخرج الصوت،
+           * ونسخة منه إلى HeadAudio لتحليل حركة الفم.
+           */
+          audioSource.connect(head.audioCtx.destination);
+          audioSource.connect(headAudio);
+
+          headAudio.start();
+          audioSource.start(0);
+
+          audioSource.onended = () => {
+            headAudio.stop();
+            audioSource = null;
+
+            /*
+             * مهلة قصيرة حتى تنتهي آخر حركة للفم
+             * قبل إنهاء التسجيل.
+             */
+            setTimeout(() => {
+              window.videoFinished = true;
+              setStatus("اكتمل التسجيل");
+            }, 700);
+          };
+        };
+
+        window.avatarReady = true;
+        setStatus("تم تجهيز الشخصية");
+
+        setTimeout(() => {
+          statusElement.style.display = "none";
+        }, 1200);
+
+      } catch (error) {
+        console.error("Initialization error:", error);
+
+        window.avatarReady = false;
+        setStatus(`حدث خطأ: ${error.message}`);
+      }
+    }
+
+    initialize();
+  </script>
+</body>
+</html>
