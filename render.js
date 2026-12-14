@@ -42,9 +42,7 @@ function validateGlb(filePath) {
   const actualLength = fs.statSync(filePath).size;
 
   if (magic !== "glTF") {
-    throw new Error(
-      `${filePath} ليس ملف GLB صالحًا. البداية: ${JSON.stringify(magic)}`
-    );
+    throw new Error(`${filePath} ليس ملف GLB صالحًا`);
   }
 
   if (version !== 2) {
@@ -55,8 +53,8 @@ function validateGlb(filePath) {
 
   if (declaredLength > actualLength) {
     throw new Error(
-      `${filePath} غير مكتمل. الحجم المعلن: ${declaredLength}، ` +
-      `الحجم الفعلي: ${actualLength}`
+      `${filePath} غير مكتمل: الحجم المعلن ${declaredLength}، ` +
+      `والحجم الفعلي ${actualLength}`
     );
   }
 
@@ -141,30 +139,37 @@ try {
 
   console.log("تم تحميل المجسم. بدء الصوت...");
 
-  await page.evaluate(async () => {
+  const audioDuration = await page.evaluate(async () => {
     if (typeof window.startAudio !== "function") {
       throw new Error("الدالة window.startAudio غير متاحة");
     }
 
-    await window.startAudio();
+    return await window.startAudio();
   });
 
-  console.log("بدأ التسجيل. انتظار انتهاء الصوت...");
-
-  await page.waitForFunction(
-    () => window.videoFinished === true || window.avatarError !== null,
-    {
-      timeout: 600000
-    }
-  );
-
-  const pageError = await page.evaluate(() => window.avatarError);
-
-  if (pageError) {
-    throw new Error(`حدث خطأ داخل الصفحة: ${pageError}`);
+  if (
+    typeof audioDuration !== "number" ||
+    !Number.isFinite(audioDuration) ||
+    audioDuration <= 0
+  ) {
+    throw new Error(
+      `مدة الصوت غير صالحة: ${String(audioDuration)}`
+    );
   }
 
-  console.log("انتهى الصوت. حفظ التسجيل...");
+  console.log(`بدأ التسجيل. مدة الصوت: ${audioDuration.toFixed(2)} ثانية`);
+
+  /*
+   * لا نعتمد على onended أو waitForFunction.
+   * ننتظر مدة الصوت مباشرة داخل Node.js.
+   */
+  const waitMilliseconds = Math.ceil(audioDuration * 1000) + 1800;
+
+  await new Promise((resolve) => {
+    setTimeout(resolve, waitMilliseconds);
+  });
+
+  console.log("انتهت مدة الصوت. حفظ التسجيل...");
 
   const recordedVideo = page.video();
 
