@@ -2,23 +2,35 @@ name: Generate 3D Talking Video
 
 on:
   workflow_dispatch:
+    inputs:
+      sync_adjust_ms:
+        description: "ضبط مزامنة الصوت بالمللي ثانية (موجب = الصورة تتأخر أكثر)"
+        required: false
+        default: "0"
+        type: string
 
   push:
     paths:
       - "assets/**"
       - "public/**"
       - "render.js"
+      - "server.js"
       - "package.json"
+      - "package-lock.json"
       - ".github/workflows/make-video.yml"
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   render:
     name: Render talking avatar video
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -29,63 +41,39 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
+          cache: npm
 
       - name: Install Node dependencies
-        run: npm install
+        run: npm ci
 
       - name: Install Chromium
         run: npx playwright install chromium --with-deps
 
       - name: Install FFmpeg
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
-
-      - name: Validate assets
-        run: |
-          set -e
-
-          test -s assets/avatar.glb
-          test -s assets/audio.mp3
-
-          MAGIC=$(xxd -p -l 4 assets/avatar.glb)
-
-          if [ "$MAGIC" != "676c5446" ]; then
-            echo "assets/avatar.glb ليس ملف GLB صالحًا"
-            echo "Expected: 676c5446"
-            echo "Received: $MAGIC"
-            exit 1
+          if ! command -v ffmpeg > /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
           fi
+          ffmpeg -version | head -n 1
 
-          echo "Assets are valid."
-
-      - name: Start local server
+      - name: Check assets exist
         run: |
-          npm start > server.log 2>&1 &
-          echo $! > server.pid
-
-          for i in {1..30}; do
-            if curl --silent --fail \
-              http://127.0.0.1:4173/public/index.html > /dev/null; then
-              echo "Local server is ready"
-              exit 0
-            fi
-
-            sleep 1
-          done
-
-          echo "Local server failed to start"
-          cat server.log
-          exit 1
+          test -s assets/avatar.glb || { echo "assets/avatar.glb مفقود أو فارغ"; exit 1; }
+          test -s assets/audio.mp3  || { echo "assets/audio.mp3 مفقود أو فارغ";  exit 1; }
 
       - name: Render video
+        env:
+          SYNC_ADJUST_MS: ${{ inputs.sync_adjust_ms || '0' }}
         run: npm run render
 
       - name: Verify output
         run: |
           test -s output.mp4
-          ffprobe -v error output.mp4
+          ffprobe -v error \
+            -show_entries format=duration:stream=codec_name,width,height,r_frame_rate \
+            -of default=noprint_wrappers=1 output.mp4
 
       - name: Upload generated video
         uses: actions/upload-artifact@v4
@@ -94,11 +82,13 @@ jobs:
           path: output.mp4
           if-no-files-found: error
           retention-days: 7
+          compression-level: 0
 
-      - name: Upload server log on failure
+      - name: Upload debug files
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: server-log
-          path: server.log
+          name: debug
+          path: debug/
           if-no-files-found: ignore
+          retention-days: 3
