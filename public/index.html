@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="icon" href="data:,">
   <title>3D Talking Avatar</title>
 
   <style>
@@ -21,6 +22,7 @@
       height: 100vh;
     }
 
+    /* شريط الحالة يظهر فقط عند فتح الصفحة بالشكل: index.html?debug */
     #status {
       position: fixed;
       z-index: 100;
@@ -35,13 +37,18 @@
       font-size: 14px;
       line-height: 1.5;
     }
+
+    #status[hidden] {
+      display: none;
+    }
   </style>
 
+  <!-- كل الإصدارات مثبتة بدقة لضمان نتيجة ثابتة في كل تشغيل -->
   <script type="importmap">
   {
     "imports": {
-      "three": "https://cdn.jsdelivr.net/npm/three@0.186/build/three.module.js",
-      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186/examples/jsm/",
+      "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/",
       "talkinghead": "https://cdn.jsdelivr.net/gh/met4citizen/TalkingHead@v1.8.2/modules/talkinghead.mjs",
       "headaudio": "https://cdn.jsdelivr.net/gh/met4citizen/HeadAudio@v1.1.0/modules/headaudio.mjs"
     }
@@ -51,47 +58,211 @@
 
 <body>
   <div id="avatar"></div>
-  <div id="status">جاري تحميل الصفحة...</div>
+  <div id="status" hidden></div>
 
   <script type="module">
     import { TalkingHead } from "talkinghead";
     import { HeadAudio } from "headaudio";
 
-    const avatarElement = document.getElementById("avatar");
-    const statusElement = document.getElementById("status");
+    /* ------------------------------------------------------------------ */
+    /* الإعدادات                                                           */
+    /* ------------------------------------------------------------------ */
+
+    const AVATAR_URL = "../assets/avatar.glb";
+    const AUDIO_URL = "../assets/audio.mp3";
+    const HEADAUDIO_BASE =
+      "https://cdn.jsdelivr.net/gh/met4citizen/HeadAudio@v1.1.0";
+
+    const DEBUG = new URLSearchParams(location.search).has("debug");
+
+    /* ------------------------------------------------------------------ */
+    /* الواجهة التي يستخدمها render.js                                      */
+    /* ------------------------------------------------------------------ */
 
     window.avatarReady = false;
     window.avatarError = null;
-    window.videoFinished = false;
-    window.audioDuration = 0;
     window.startAudio = null;
+
+    /* ------------------------------------------------------------------ */
+    /* حالة داخلية                                                         */
+    /* ------------------------------------------------------------------ */
+
+    const statusElement = document.getElementById("status");
+    statusElement.hidden = !DEBUG;
 
     let head = null;
     let headAudio = null;
     let audioSource = null;
+    let gestureTimer = null;
+    let cleanupTimer = null;
 
     function setStatus(message) {
       statusElement.textContent = message;
       console.log(message);
     }
 
+    /* ------------------------------------------------------------------ */
+    /* حركة اليدين                                                         */
+    /* ------------------------------------------------------------------ */
+
+    function stopGestures() {
+      if (gestureTimer !== null) {
+        clearTimeout(gestureTimer);
+        gestureTimer = null;
+      }
+    }
+
+    function scheduleNextGesture() {
+      /* فاصل عشوائي بين 3 و5 ثوانٍ ليبدو الأمر طبيعيًا أكثر */
+      gestureTimer = setTimeout(() => {
+        try {
+          head?.speakWithHands(0, 1);
+        } catch (error) {
+          console.warn("تعذر تحريك اليدين:", error);
+        }
+
+        scheduleNextGesture();
+      }, 3000 + Math.random() * 2000);
+    }
+
+    function startGestures() {
+      stopGestures();
+
+      try {
+        head.playGesture("handup", 2.5, false, 800);
+      } catch (error) {
+        console.warn("تعذر تشغيل إيماءة اليد:", error);
+      }
+
+      try {
+        head.speakWithHands(0, 1);
+      } catch (error) {
+        console.warn("تعذر تشغيل حركة اليدين:", error);
+      }
+
+      scheduleNextGesture();
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* إيقاف التشغيل وتنظيف الموارد                                         */
+    /* ------------------------------------------------------------------ */
+
+    function stopPlayback() {
+      if (cleanupTimer !== null) {
+        clearTimeout(cleanupTimer);
+        cleanupTimer = null;
+      }
+
+      stopGestures();
+
+      try {
+        headAudio?.stop();
+      } catch {
+        /* متوقف مسبقًا */
+      }
+
+      if (audioSource) {
+        audioSource.onended = null;
+
+        try {
+          audioSource.stop();
+        } catch {
+          /* انتهى مسبقًا */
+        }
+
+        audioSource.disconnect();
+        audioSource = null;
+      }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* تشغيل الصوت مع تحريك الشخصية                                         */
+    /* ------------------------------------------------------------------ */
+
+    async function startAudio() {
+      if (!head || !headAudio) {
+        throw new Error("لم يتم تجهيز الشخصية بعد");
+      }
+
+      stopPlayback();
+
+      if (head.audioCtx.state === "suspended") {
+        await head.audioCtx.resume();
+      }
+
+      setStatus("جاري تحميل الملف الصوتي...");
+
+      const response = await fetch(AUDIO_URL, { cache: "no-store" });
+
+      if (!response.ok) {
+        throw new Error(
+          `تعذر تحميل الصوت: ${response.status} ${response.statusText}`
+        );
+      }
+
+      const audioBuffer = await head.audioCtx.decodeAudioData(
+        await response.arrayBuffer()
+      );
+
+      audioSource = head.audioCtx.createBufferSource();
+      audioSource.buffer = audioBuffer;
+      audioSource.connect(head.audioCtx.destination);
+      audioSource.connect(headAudio);
+
+      headAudio.start();
+      startGestures();
+
+      /*
+       * لحظة بدء الصوت بالساعة العامة للنظام (Date.now).
+       * يستخدمها render.js لقص الفيديو بدقة بحيث يبدأ مع الصوت تمامًا.
+       */
+      audioSource.start(0);
+      const startedAt = Date.now();
+
+      setStatus("جاري تشغيل الصوت وتحريك الشخصية...");
+
+      const cleanup = () => {
+        stopPlayback();
+        setStatus("اكتمل تشغيل الصوت");
+      };
+
+      audioSource.onended = cleanup;
+
+      /* احتياط في حال لم يُطلق المتصفح حدث onended */
+      cleanupTimer = setTimeout(
+        cleanup,
+        Math.ceil(audioBuffer.duration * 1000) + 1500
+      );
+
+      return { duration: audioBuffer.duration, startedAt };
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* تهيئة الشخصية                                                       */
+    /* ------------------------------------------------------------------ */
+
     async function initializeAvatar() {
       try {
         setStatus("جاري تهيئة الشخصية ثلاثية الأبعاد...");
 
-        head = new TalkingHead(avatarElement, {
+        head = new TalkingHead(document.getElementById("avatar"), {
           ttsEndpoint: "",
-          cameraView: "upper",
+
+          /* نستخدم صوتًا جاهزًا، فلا حاجة لوحدات مزامنة الشفاه النصية */
+          lipsyncModules: [],
+
+          cameraView: "full",
           cameraRotateEnable: false,
           cameraPanEnable: false,
           cameraZoomEnable: false,
+
           avatarMood: "neutral"
         });
 
-        setStatus("جاري تحميل assets/avatar.glb...");
+        setStatus("جاري تحميل avatar.glb ...");
 
         await head.showAvatar({
-          url: "/assets/avatar.glb",
+          url: AVATAR_URL,
           body: "M",
           avatarMood: "neutral"
         });
@@ -99,126 +270,45 @@
         setStatus("جاري تهيئة نظام تحليل الصوت...");
 
         await head.audioCtx.audioWorklet.addModule(
-          "https://cdn.jsdelivr.net/gh/met4citizen/HeadAudio@v1.1.0/modules/headworklet.mjs"
+          `${HEADAUDIO_BASE}/modules/headworklet.mjs`
         );
 
         headAudio = new HeadAudio(head.audioCtx, {
-          processorOptions: {
-            visemeEventsEnabled: true
-          }
+          processorOptions: {}
         });
 
         setStatus("جاري تحميل نموذج حركة الفم...");
 
-        await headAudio.loadModel(
-          "https://cdn.jsdelivr.net/gh/met4citizen/HeadAudio@v1.1.0/dist/model-en-mixed.bin"
-        );
+        await headAudio.loadModel(`${HEADAUDIO_BASE}/dist/model-en-mixed.bin`);
 
+        /* تحديث حركة الفم مع كل إطار */
         head.opt.update = headAudio.update.bind(headAudio);
 
+        /* ربط قيم visemes بـ morph targets في المجسم */
         headAudio.onvalue = (key, value) => {
-          if (head && head.mtAvatar && head.mtAvatar[key]) {
-            Object.assign(head.mtAvatar[key], {
-              newvalue: value,
-              needsUpdate: true
-            });
+          const target = head?.mtAvatar?.[key];
+
+          if (target) {
+            Object.assign(target, { newvalue: value, needsUpdate: true });
           }
         };
 
-        window.startAudio = async () => {
-          if (!head || !headAudio) {
-            throw new Error("لم يتم تجهيز نظام الصوت بعد");
-          }
-
-          if (head.audioCtx.state === "suspended") {
-            await head.audioCtx.resume();
-          }
-
-          if (audioSource) {
-            try {
-              audioSource.stop();
-            } catch {
-              // المصدر متوقف مسبقًا
-            }
-
-            audioSource.disconnect();
-            audioSource = null;
-          }
-
-          window.videoFinished = false;
-          window.audioDuration = 0;
-
-          setStatus("جاري تحميل الملف الصوتي...");
-
-          const response = await fetch("/assets/audio.mp3", {
-            cache: "no-store"
-          });
-
-          if (!response.ok) {
-            throw new Error(
-              `تعذر تحميل audio.mp3: ${response.status} ${response.statusText}`
-            );
-          }
-
-          const audioData = await response.arrayBuffer();
-          const audioBuffer =
-            await head.audioCtx.decodeAudioData(audioData);
-
-          window.audioDuration = audioBuffer.duration;
-
-          audioSource = head.audioCtx.createBufferSource();
-          audioSource.buffer = audioBuffer;
-
-          audioSource.connect(head.audioCtx.destination);
-          audioSource.connect(headAudio);
-
-          headAudio.start();
-          audioSource.start(0);
-
-          setStatus("جاري تشغيل الصوت وتسجيل حركة الفم...");
-
-          audioSource.onended = () => {
-            try {
-              headAudio.stop();
-            } catch {
-              // متوقف مسبقًا
-            }
-
-            if (audioSource) {
-              audioSource.disconnect();
-              audioSource = null;
-            }
-
-            window.setTimeout(() => {
-              window.videoFinished = true;
-              setStatus("اكتمل تشغيل الصوت");
-            }, 700);
-          };
-
-          return audioBuffer.duration;
-        };
-
+        window.startAudio = startAudio;
         window.avatarReady = true;
-        window.avatarError = null;
 
         setStatus("تم تجهيز الشخصية بنجاح");
-
-        window.setTimeout(() => {
-          statusElement.style.display = "none";
-        }, 1200);
-
       } catch (error) {
-        const errorMessage =
-          error instanceof Error ? error.message : String(error);
+        const message = error instanceof Error ? error.message : String(error);
 
         console.error("Avatar initialization failed:", error);
 
+        stopPlayback();
+
         window.avatarReady = false;
-        window.avatarError = errorMessage;
-        window.videoFinished = false;
+        window.avatarError = message;
         window.startAudio = null;
 
-        setStatus(`حدث خطأ: ${errorMessage}`);
+        setStatus(`حدث خطأ: ${message}`);
       }
     }
 
