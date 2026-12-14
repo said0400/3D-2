@@ -1,6 +1,7 @@
 import { chromium } from "playwright";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import { startServer } from "./server.js";
 
 /* ---------------------------------------------------------------------- */
@@ -25,7 +26,7 @@ function numberFromEnv(name, fallback) {
 
 const AVATAR_PATH = "./assets/avatar.glb";
 const AUDIO_PATH = "./assets/audio.mp3";
-const TEMP_VIDEO_DIR = "./temp_video";
+const TEMP_FRAMES_DIR = "./temp_frames";
 const DEBUG_DIR = "./debug";
 const OUTPUT_PATH = "./output.mp4";
 
@@ -49,8 +50,8 @@ const CONFIG = {
 
   /*
    * ضبط دقيق للمزامنة بالمللي ثانية.
-   * قيمة موجبة = يتأخر الفيديو عن الصوت أكثر (الصوت يسبق الصورة).
-   * قيمة سالبة = العكس. ابدأ بـ 0 ثم عدّل إن لزم.
+   * قيمة موجبة = الصوت يتأخر عن الصورة (استخدمها إن كان الصوت يسبق حركة الفم).
+   * قيمة سالبة = الصوت يتقدم على الصورة. ابدأ بـ 0 ثم عدّل إن لزم.
    */
   syncAdjustMs: numberFromEnv("SYNC_ADJUST_MS", 0)
 };
@@ -124,48 +125,149 @@ function validateGlb(filePath) {
 }
 
 /* ---------------------------------------------------------------------- */
-/* دمج الفيديو المسجَّل مع الصوت الأصلي                                      */
+/* التقاط الإطارات بتوقيتها الحقيقي                                          */
 /* ---------------------------------------------------------------------- */
 
 /**
- * يقص الفيديو بحيث يبدأ قبل بدء الصوت بمقدار leadIn، ثم يدمجه مع الصوت.
- * هذا هو الإصلاح الأهم: التسجيل يبدأ فور فتح الصفحة (وقبل اكتمال تحميل
- * المجسم)، فلو دُمج الصوت من الثانية 0 لتأخر الفيديو عنه بمدة التحميل كلها.
+ * بدل recordVideo (الذي يضغط الزمن عندما يكون الجهاز بطيئًا فيختل التزامن)،
+ * نلتقط كل إطار عبر CDP screencast مع ختم زمنه الحقيقي، ثم نبني الفيديو من
+ * هذه الأزمنة. بهذا يبقى التزامن صحيحًا حتى لو كان التصيير بطيئًا.
  */
-function muxVideo({ rawVideoPath, audioOffsetSec, audioDurationSec }) {
+async function startFrameCapture(context, page) {
+  const cdp = await context.newCDPSession(page);
+  const frames = [];
+
+  cdp.on("Page.screencastFrame", async ({ data, metadata, sessionId }) => {
+    const file = path.resolve(
+      TEMP_FRAMES_DIR,
+      `${String(frames.length).padStart(6, "0")}.jpg`
+    );
+
+    fs.writeFileSync(file, Buffer.from(data, "base64"));
+
+    frames.push({
+      file,
+      ts: typeof metadata?.timestamp === "number"
+        ? metadata.timestamp
+        : Date.now() / 1000
+    });
+
+    await cdp.send("Page.screencastFrameAck", { sessionId }).catch(() => {});
+  });
+
+  await cdp.send("Page.startScreencast", {
+    format: "jpeg",
+    quality: 92,
+    maxWidth: CONFIG.renderWidth,
+    maxHeight: CONFIG.renderHeight,
+    everyNthFrame: 1
+  });
+
+  return {
+    frames,
+    async stop() {
+      await cdp.send("Page.stopScreencast").catch(() => {});
+      await cdp.detach().catch(() => {});
+    }
+  };
+}
+
+/**
+ * يبني قائمة concat: كل إطار يُعرض من لحظة التقاطه حتى لحظة الإطار التالي.
+ * الزمن 0 للفيديو = لحظة بدء الصوت ناقص leadIn.
+ */
+function buildConcatList({ frames, videoStartSec, videoEndSec }) {
+  const sorted = [...frames].sort((x, y) => x.ts - y.ts);
+
+  /* آخر إطار التُقط قبل بداية الفيديو يُعرض في أوله */
+  let first = 0;
+
+  for (let i = 0; i < sorted.length; i++) {
+    if (sorted[i].ts <= videoStartSec) first = i;
+  }
+
+  const lines = ["ffconcat version 1.0"];
+  let lastFile = null;
+  let shown = 0;
+
+  for (let i = first; i < sorted.length; i++) {
+    const start = Math.max(sorted[i].ts, videoStartSec);
+    const end = Math.min(
+      i + 1 < sorted.length ? sorted[i + 1].ts : videoEndSec,
+      videoEndSec
+    );
+
+    if (end - start <= 0.0005) continue;
+
+    lines.push(`file '${sorted[i].file}'`);
+    lines.push(`duration ${(end - start).toFixed(4)}`);
+    lastFile = sorted[i].file;
+    shown++;
+  }
+
+  if (!lastFile) {
+    throw new Error("لا توجد إطارات ضمن نطاق الفيديو المطلوب");
+  }
+
+  /* مطلوب في ffconcat: تكرار آخر ملف حتى تُحتسب مدته */
+  lines.push(`file '${lastFile}'`);
+
+  return { text: lines.join("\n") + "\n", shown };
+}
+
+/* ---------------------------------------------------------------------- */
+/* بناء الفيديو النهائي مع الصوت الأصلي                                      */
+/* ---------------------------------------------------------------------- */
+
+function buildVideo({ frames, audioStartSec, audioDurationSec }) {
   const leadInSec = CONFIG.leadInMs / 1000;
   const tailSec = CONFIG.tailMs / 1000;
 
-  const videoStartSec = Math.max(0, audioOffsetSec - leadInSec);
-  const actualLeadInSec = audioOffsetSec - videoStartSec;
-  const totalSec = actualLeadInSec + audioDurationSec + tailSec;
+  const videoStartSec = audioStartSec - leadInSec;
+  const totalSec = leadInSec + audioDurationSec + tailSec;
+  const videoEndSec = videoStartSec + totalSec;
+
+  const { text, shown } = buildConcatList({
+    frames,
+    videoStartSec,
+    videoEndSec
+  });
+
+  const listPath = path.resolve(TEMP_FRAMES_DIR, "frames.ffconcat");
+  fs.writeFileSync(listPath, text);
+
+  /* الصوت يبدأ بعد leadIn (مع ضبط المزامنة اليدوي) */
+  let audioDelayMs = Math.round(CONFIG.leadInMs + CONFIG.syncAdjustMs);
+
+  if (audioDelayMs < 0) {
+    console.warn("SYNC_ADJUST_MS يتجاوز مدة lead-in، سيُستخدم 0.");
+    audioDelayMs = 0;
+  }
 
   console.log(
-    `قص الفيديو من الثانية ${videoStartSec.toFixed(2)} ` +
-    `(بدء الصوت عند ${audioOffsetSec.toFixed(2)}) | ` +
-    `المدة النهائية ${totalSec.toFixed(2)} ثانية`
+    `بناء الفيديو من ${shown} إطارًا | المدة ${totalSec.toFixed(2)} ثانية | ` +
+    `تأخير الصوت ${audioDelayMs}ms`
   );
 
   const videoFilter = [
+    `fps=${CONFIG.fps}`,
     `scale=${CONFIG.outputWidth}:${CONFIG.outputHeight}:flags=lanczos`,
-    `fps=${CONFIG.fps}`
+    "format=yuv420p"
   ].join(",");
-
-  const audioFilter =
-    `adelay=${Math.round(actualLeadInSec * 1000)}:all=1,apad`;
 
   execFileSync(
     "ffmpeg",
     [
       "-y",
       "-hide_banner",
-      "-ss", videoStartSec.toFixed(3),
-      "-i", rawVideoPath,
+      "-f", "concat",
+      "-safe", "0",
+      "-i", listPath,
       "-i", AUDIO_PATH,
       "-map", "0:v:0",
       "-map", "1:a:0",
       "-vf", videoFilter,
-      "-af", audioFilter,
+      "-af", `adelay=${audioDelayMs}:all=1,apad`,
       "-t", totalSec.toFixed(3),
       "-c:v", "libx264",
       "-preset", "medium",
@@ -185,6 +287,29 @@ function muxVideo({ rawVideoPath, audioOffsetSec, audioDurationSec }) {
 /* التشغيل الرئيسي                                                          */
 /* ---------------------------------------------------------------------- */
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/*
+ * يتأكد أن الشخصية تُرسم فعلًا (الإطارات تتزايد) قبل بدء التسجيل الفعلي.
+ * بدون هذا الفحص كنا ننتج فيديو ثابتًا بصمت عندما يتعطل الرسم.
+ */
+async function assertAvatarIsRendering(page, pageErrors) {
+  const before = await page.evaluate(() => window.avatarFrames);
+  await sleep(2000);
+  const after = await page.evaluate(() => window.avatarFrames);
+
+  console.log(`إطارات مرسومة خلال ثانيتين: ${after - before}`);
+
+  if (after - before < 2) {
+    throw new Error(
+      "الشخصية متجمدة: لا يتم رسم إطارات جديدة. " +
+      (pageErrors.length
+        ? `أول خطأ في الصفحة: ${pageErrors[0]}`
+        : "لا توجد أخطاء JavaScript ظاهرة، تحقق من دعم WebGL.")
+    );
+  }
+}
+
 function isIgnorableRequest(url) {
   return url.endsWith("/favicon.ico") || url.startsWith("data:");
 }
@@ -194,7 +319,7 @@ async function main() {
   requireFile(AUDIO_PATH);
   validateGlb(AVATAR_PATH);
 
-  for (const dir of [TEMP_VIDEO_DIR, DEBUG_DIR]) {
+  for (const dir of [TEMP_FRAMES_DIR, DEBUG_DIR]) {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.mkdirSync(dir, { recursive: true });
   }
@@ -207,6 +332,7 @@ async function main() {
   let browser = null;
   let context = null;
   let page = null;
+  const pageErrors = [];
 
   try {
     browser = await chromium.launch({
@@ -227,18 +353,9 @@ async function main() {
         width: CONFIG.renderWidth,
         height: CONFIG.renderHeight
       },
-      deviceScaleFactor: 1,
-      recordVideo: {
-        dir: TEMP_VIDEO_DIR,
-        size: {
-          width: CONFIG.renderWidth,
-          height: CONFIG.renderHeight
-        }
-      }
+      deviceScaleFactor: 1
     });
 
-    /* بداية تسجيل الفيديو تقريبًا = لحظة إنشاء الصفحة */
-    const recordingStartedAt = Date.now();
     page = await context.newPage();
 
     page.on("console", (message) => {
@@ -246,6 +363,7 @@ async function main() {
     });
 
     page.on("pageerror", (error) => {
+      pageErrors.push(error.message || String(error));
       console.error("[Browser error]", error);
     });
 
@@ -299,7 +417,15 @@ async function main() {
       throw new Error(`فشل تحميل الشخصية: ${avatarError}`);
     }
 
-    console.log("تم تحميل المجسم. بدء الصوت...");
+    await assertAvatarIsRendering(page, pageErrors);
+
+    console.log("تم تحميل المجسم. بدء التقاط الإطارات...");
+
+    const captureStartedAt = Date.now();
+    const capture = await startFrameCapture(context, page);
+
+    /* لقطات هادئة قبل بدء الكلام (تُقص منها leadIn بالتحديد لاحقًا) */
+    await sleep(CONFIG.leadInMs + 300);
 
     const { duration, startedAt } = await page.evaluate(() =>
       window.startAudio()
@@ -309,43 +435,55 @@ async function main() {
       throw new Error(`مدة الصوت غير صالحة: ${String(duration)}`);
     }
 
-    const audioOffsetSec =
-      (startedAt - recordingStartedAt + CONFIG.syncAdjustMs) / 1000;
-
-    console.log(
-      `بدأ الصوت بعد ${audioOffsetSec.toFixed(2)} ثانية من بدء التسجيل. ` +
-      `مدة الصوت: ${duration.toFixed(2)} ثانية`
-    );
+    console.log(`بدأ الصوت. مدة الصوت: ${duration.toFixed(2)} ثانية`);
 
     /*
      * ننتظر داخل Node.js لا داخل المتصفح (لا نعتمد على onended)،
      * مع هامش صغير إضافي حتى لا يُقطع آخر المقطع.
      */
-    await new Promise((resolve) => {
-      setTimeout(resolve, Math.ceil(duration * 1000) + CONFIG.tailMs + 400);
-    });
+    await sleep(Math.ceil(duration * 1000) + CONFIG.tailMs + 400);
 
-    console.log("انتهى الصوت. حفظ التسجيل...");
+    await capture.stop();
 
-    const recordedVideo = page.video();
+    const captureSeconds = (Date.now() - captureStartedAt) / 1000;
+    const captureFps = capture.frames.length / captureSeconds;
+
+    console.log(
+      `انتهى الصوت. الإطارات الملتقطة: ${capture.frames.length} ` +
+      `(${captureFps.toFixed(1)} إطار/ثانية)`
+    );
+
+    if (captureFps < 8) {
+      console.warn(
+        "تحذير: معدل الالتقاط منخفض فسيبدو الفيديو متقطعًا (المزامنة تبقى صحيحة). " +
+        "قلّل RENDER_WIDTH/RENDER_HEIGHT (مثل 540x960) أو استخدم runner أقوى."
+      );
+    }
+
+    if (pageErrors.length >= 20) {
+      throw new Error(
+        `تكررت أخطاء الصفحة ${pageErrors.length} مرة أثناء التسجيل، ` +
+        `فالفيديو غير صالح. أول خطأ: ${pageErrors[0]}`
+      );
+    }
+
+    if (capture.frames.length < 10) {
+      throw new Error(
+        `عدد الإطارات الملتقطة قليل جدًا (${capture.frames.length}). ` +
+        "التصيير شبه متوقف."
+      );
+    }
 
     await context.close();
     context = null;
 
-    const rawVideoPath = await recordedVideo.path();
-
-    /* نسخة للفحص عند وجود مشكلة في المزامنة */
-    fs.copyFileSync(rawVideoPath, `${DEBUG_DIR}/raw.webm`);
-
-    console.log("دمج الفيديو مع الصوت الأصلي...");
-
-    muxVideo({
-      rawVideoPath,
-      audioOffsetSec,
+    buildVideo({
+      frames: capture.frames,
+      audioStartSec: startedAt / 1000,
       audioDurationSec: duration
     });
 
-    fs.rmSync(TEMP_VIDEO_DIR, { recursive: true, force: true });
+    fs.rmSync(TEMP_FRAMES_DIR, { recursive: true, force: true });
 
     console.log(`تم إنشاء الفيديو بنجاح: ${OUTPUT_PATH}`);
   } catch (error) {
