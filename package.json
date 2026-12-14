@@ -1,15 +1,17 @@
 {
-  "name": "talkinghead-video-generator",
-  "version": "1.0.0",
-  "description": "Generate a video from a 3D avatar and an audio file",
-  "type": "module",
+  "name": "talking-avatar-video",
+  "version": "2.0.0",
   "private": true,
+  "type": "module",
+  "description": "Render a 3D talking avatar (GLB + MP3) to an MP4 video using Playwright and FFmpeg",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
-    "start": "http-server . --port 4173 -c-1",
+    "start": "node server.js",
     "render": "node render.js"
   },
   "dependencies": {
-    "http-server": "14.1.1",
-    "playwright": "1.49.0"
+    "playwright": "1.66.0"
   }
 }
