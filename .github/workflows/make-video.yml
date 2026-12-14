@@ -8,6 +8,16 @@ on:
         required: false
         default: "0"
         type: string
+      render_width:
+        description: "عرض التصيير بالبكسل (أقل = حركة أنعم)"
+        required: false
+        default: "720"
+        type: string
+      render_height:
+        description: "ارتفاع التصيير بالبكسل"
+        required: false
+        default: "1280"
+        type: string
 
   push:
     paths:
@@ -66,6 +76,8 @@ jobs:
       - name: Render video
         env:
           SYNC_ADJUST_MS: ${{ inputs.sync_adjust_ms || '0' }}
+          RENDER_WIDTH: ${{ inputs.render_width || '720' }}
+          RENDER_HEIGHT: ${{ inputs.render_height || '1280' }}
         run: npm run render
 
       - name: Verify output
