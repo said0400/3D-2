@@ -21,21 +21,19 @@ function requireFile(filePath) {
     throw new Error(`الملف غير موجود: ${filePath}`);
   }
 
-  const stats = fs.statSync(filePath);
-
-  if (stats.size === 0) {
+  if (fs.statSync(filePath).size === 0) {
     throw new Error(`الملف فارغ: ${filePath}`);
   }
 }
 
 function validateGlb(filePath) {
-  const file = fs.openSync(filePath, "r");
+  const descriptor = fs.openSync(filePath, "r");
   const header = Buffer.alloc(12);
 
   try {
-    fs.readSync(file, header, 0, 12, 0);
+    fs.readSync(descriptor, header, 0, 12, 0);
   } finally {
-    fs.closeSync(file);
+    fs.closeSync(descriptor);
   }
 
   const magic = header.toString("ascii", 0, 4);
@@ -45,8 +43,7 @@ function validateGlb(filePath) {
 
   if (magic !== "glTF") {
     throw new Error(
-      `${filePath} ليس ملف GLB صالحًا. ` +
-      `البداية المقروءة هي: ${JSON.stringify(magic)}`
+      `${filePath} ليس ملف GLB صالحًا. البداية: ${JSON.stringify(magic)}`
     );
   }
 
@@ -58,9 +55,8 @@ function validateGlb(filePath) {
 
   if (declaredLength > actualLength) {
     throw new Error(
-      `${filePath} غير مكتمل: ` +
-      `الحجم المعلن ${declaredLength} بايت، ` +
-      `لكن الحجم الفعلي ${actualLength} بايت`
+      `${filePath} غير مكتمل. الحجم المعلن: ${declaredLength}، ` +
+      `الحجم الفعلي: ${actualLength}`
     );
   }
 
@@ -133,14 +129,14 @@ try {
   await page.waitForFunction(
     () => window.avatarReady === true || window.avatarError !== null,
     {
-      timeout: 120000
+      timeout: 180000
     }
   );
 
   const avatarError = await page.evaluate(() => window.avatarError);
 
   if (avatarError) {
-    throw new Error(`فشل تحميل الشخصية داخل المتصفح: ${avatarError}`);
+    throw new Error(`فشل تحميل الشخصية: ${avatarError}`);
   }
 
   console.log("تم تحميل المجسم. بدء الصوت...");
@@ -156,11 +152,17 @@ try {
   console.log("بدأ التسجيل. انتظار انتهاء الصوت...");
 
   await page.waitForFunction(
-    () => window.videoFinished === true,
+    () => window.videoFinished === true || window.avatarError !== null,
     {
       timeout: 600000
     }
   );
+
+  const pageError = await page.evaluate(() => window.avatarError);
+
+  if (pageError) {
+    throw new Error(`حدث خطأ داخل الصفحة: ${pageError}`);
+  }
 
   console.log("انتهى الصوت. حفظ التسجيل...");
 
