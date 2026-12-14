@@ -3,7 +3,6 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-
   <title>3D Talking Avatar</title>
 
   <style>
@@ -29,14 +28,12 @@
       bottom: 16px;
       max-width: calc(100vw - 32px);
       padding: 10px 14px;
-      color: #ffffff;
+      color: #fff;
       background: rgba(0, 0, 0, 0.75);
       border-radius: 6px;
       font-family: Arial, sans-serif;
       font-size: 14px;
       line-height: 1.5;
-      direction: rtl;
-      text-align: right;
     }
   </style>
 
@@ -63,9 +60,6 @@
     const avatarElement = document.getElementById("avatar");
     const statusElement = document.getElementById("status");
 
-    /*
-     * متغيرات عامة يستخدمها render.js
-     */
     window.avatarReady = false;
     window.avatarError = null;
     window.videoFinished = false;
@@ -74,6 +68,7 @@
     let head = null;
     let headAudio = null;
     let audioSource = null;
+    let finishTimer = null;
 
     function setStatus(message) {
       statusElement.textContent = message;
@@ -86,12 +81,10 @@
 
         head = new TalkingHead(avatarElement, {
           ttsEndpoint: "",
-
           cameraView: "upper",
           cameraRotateEnable: false,
           cameraPanEnable: false,
           cameraZoomEnable: false,
-
           avatarMood: "neutral"
         });
 
@@ -105,9 +98,6 @@
 
         setStatus("جاري تهيئة نظام تحليل الصوت...");
 
-        /*
-         * تسجيل AudioWorklet الخاص بمكتبة HeadAudio.
-         */
         await head.audioCtx.audioWorklet.addModule(
           "https://cdn.jsdelivr.net/gh/met4citizen/HeadAudio@v1.1.0/modules/headworklet.mjs"
         );
@@ -125,20 +115,15 @@
         );
 
         /*
-         * TalkingHead يستدعي هذه الدالة تلقائيًا مع كل إطار.
-         * نستخدمها لتحديث حركة الفم.
+         * TalkingHead يستدعي opt.update مع كل إطار.
          */
         head.opt.update = headAudio.update.bind(headAudio);
 
         /*
-         * ربط visemes مع morph targets داخل المجسم.
+         * ربط visemes مع morph targets في المجسم.
          */
         headAudio.onvalue = (key, value) => {
-          if (
-            head &&
-            head.mtAvatar &&
-            head.mtAvatar[key]
-          ) {
+          if (head && head.mtAvatar && head.mtAvatar[key]) {
             Object.assign(head.mtAvatar[key], {
               newvalue: value,
               needsUpdate: true
@@ -146,9 +131,6 @@
           }
         };
 
-        /*
-         * هذه الدالة يستدعيها render.js لبدء تشغيل الصوت.
-         */
         window.startAudio = async () => {
           if (!head || !headAudio) {
             throw new Error("لم يتم تجهيز نظام الصوت بعد");
@@ -158,9 +140,11 @@
             await head.audioCtx.resume();
           }
 
-          /*
-           * منع تشغيل الصوت أكثر من مرة في الوقت نفسه.
-           */
+          if (finishTimer) {
+            clearTimeout(finishTimer);
+            finishTimer = null;
+          }
+
           if (audioSource) {
             try {
               audioSource.stop();
@@ -187,7 +171,6 @@
           }
 
           const audioData = await response.arrayBuffer();
-
           const audioBuffer =
             await head.audioCtx.decodeAudioData(audioData);
 
@@ -200,8 +183,7 @@
           audioSource.connect(head.audioCtx.destination);
 
           /*
-           * إرسال نسخة من الصوت إلى HeadAudio لتحليل حركة الفم.
-           * HeadAudio لا يخرج صوتًا إلى السماعات.
+           * إرسال نسخة إلى HeadAudio لتحليل حركة الفم.
            */
           audioSource.connect(headAudio);
 
@@ -210,23 +192,52 @@
 
           setStatus("جاري تشغيل الصوت وتسجيل حركة الفم...");
 
-          audioSource.onended = () => {
+          let finished = false;
+
+          const finishVideo = () => {
+            if (finished) {
+              return;
+            }
+
+            finished = true;
+
+            if (finishTimer) {
+              clearTimeout(finishTimer);
+              finishTimer = null;
+            }
+
             try {
               headAudio.stop();
             } catch {
               // HeadAudio متوقف مسبقًا
             }
 
-            audioSource = null;
+            if (audioSource) {
+              audioSource.disconnect();
+              audioSource = null;
+            }
 
             /*
-             * إعطاء آخر حركة للفم وقتًا قصيرًا قبل إنهاء الفيديو.
+             * مهلة قصيرة لإنهاء آخر حركة للفم.
              */
             window.setTimeout(() => {
               window.videoFinished = true;
               setStatus("اكتمل تشغيل الصوت");
             }, 700);
           };
+
+          /*
+           * المسار الأساسي.
+           */
+          audioSource.onended = finishVideo;
+
+          /*
+           * مسار احتياطي لـ Chromium headless.
+           */
+          finishTimer = window.setTimeout(
+            finishVideo,
+            Math.ceil(audioBuffer.duration * 1000) + 1500
+          );
         };
 
         window.avatarReady = true;
@@ -234,24 +245,19 @@
 
         setStatus("تم تجهيز الشخصية بنجاح");
 
-        /*
-         * إخفاء رسالة الحالة بعد تجهيز الصفحة.
-         */
         window.setTimeout(() => {
           statusElement.style.display = "none";
         }, 1200);
 
       } catch (error) {
         const errorMessage =
-          error instanceof Error
-            ? error.message
-            : String(error);
+          error instanceof Error ? error.message : String(error);
 
         console.error("Avatar initialization failed:", error);
 
         window.avatarReady = false;
         window.avatarError = errorMessage;
-        window.videoFinished = true;
+        window.videoFinished = false;
         window.startAudio = null;
 
         setStatus(`حدث خطأ: ${errorMessage}`);
